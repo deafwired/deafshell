@@ -4,10 +4,14 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <setjmp.h>
+#include <signal.h>
 
 #define INPUT_SIZE 256
 #define MAX_ARGS (INPUT_SIZE / 2 + 1)
+#define MAX_CMDS (MAX_ARGS / 2 + 1)
 #define PATH_MAX 256
+#define EXPANDED_SIZE 4096
 
 typedef struct {
     char* name;
@@ -20,7 +24,8 @@ typedef struct {
 } Alias;
 
 int tokenize(char* input, char** args, int max_args);
-char* substitute(char* part, char* buf, size_t size);
+char* meta_token(char* p, int* len);
+void expand_aliases(char* input, char* out, size_t out_size);
 char* expand_tilde(char* path, char* buf, size_t size);
 int cd(char* directory);
 int builtin_cd(char** args);
@@ -30,6 +35,9 @@ void shorten_pwd(char* pwd);
 void prompt();
 int redirect(char** args);
 int execute(char** args);
+void interrupt(int sig);
+
+jmp_buf jbuf;
 
 Builtin builtins[] = {
     {"cd", builtin_cd},
@@ -48,44 +56,88 @@ Alias aliases[] = {
 
 int main() {
     char input[INPUT_SIZE];
+    char expanded_input[EXPANDED_SIZE];
     char* args[MAX_ARGS];
     char expanded[MAX_ARGS][PATH_MAX];
+    char** cmds[MAX_CMDS];
     Builtin* b;
     int handled;
-    int i, j;
+    int num_cmds;
+    int status;
+    int i, j, k;
+
+    __sysv_signal(SIGINT, interrupt);
     do {
+        if (setjmp(jbuf) != 0) {
+            __sysv_signal(SIGINT, interrupt);
+            printf("\n");
+        }
         prompt();
         if (fgets(input, INPUT_SIZE, stdin) == NULL) {
             break;
         }
 
-        i = tokenize(input, args, MAX_ARGS);
+        expand_aliases(input, expanded_input, sizeof(expanded_input));
+        i = tokenize(expanded_input, args, MAX_ARGS);
 
         if (args[0] == NULL) {
             continue;
         }
 
         for (j = 0; j < i; j++) {
-            args[j] = substitute(args[j], expanded[j], PATH_MAX);
+            args[j] = expand_tilde(args[j], expanded[j], PATH_MAX);
         }
 
-        handled = 0;
-        for (b = builtins; b->name != NULL; b++) {
-            if (strcmp(args[0], b->name) == 0) {
-                b->fn(args);
-                handled = 1;
-                break;
+        num_cmds = 1;
+        cmds[0] = args;
+        for (j = 0; args[j] != NULL; j++) {
+            if (strcmp(args[j], "&&") == 0) {
+                args[j] = NULL;
+                if (num_cmds < MAX_CMDS) {
+                    cmds[num_cmds++] = &args[j + 1];
+                }
             }
         }
-        if (!handled) {
-            execute(args);
+
+        status = 0;
+        for (k = 0; k < num_cmds && status == 0; k++) {
+            if (cmds[k][0] == NULL) {
+                continue;
+            }
+
+            handled = 0;
+            for (b = builtins; b->name != NULL; b++) {
+                if (strcmp(cmds[k][0], b->name) == 0) {
+                    status = b->fn(cmds[k]);
+                    handled = 1;
+                    break;
+                }
+            }
+            if (!handled) {
+                status = execute(cmds[k]);
+            }
         }
     } while (strlen(input) != 0);
 }
 
+char* meta_token(char* p, int* len) {
+    if (p[0] == '&' && p[1] == '&') {
+        *len = 2;
+        return "&&";
+    }
+    if (p[0] == '<' || p[0] == '>' || p[0] == '|') {
+        *len = 1;
+        return p[0] == '<' ? "<" : p[0] == '>' ? ">" : "|";
+    }
+    *len = 0;
+    return NULL;
+}
+
 int tokenize(char* input, char** args, int max_args) {
     int i = 0;
+    int len;
     char* p = input;
+    char* tok;
 
     while (i < max_args - 1) {
         while (*p == ' ' || *p == '\t' || *p == '\n') {
@@ -95,15 +147,16 @@ int tokenize(char* input, char** args, int max_args) {
             break;
         }
 
-        if (*p == '<' || *p == '>') {
-            args[i++] = (*p == '<') ? "<" : ">";
-            p++;
+        tok = meta_token(p, &len);
+        if (tok != NULL) {
+            args[i++] = tok;
+            p += len;
             continue;
         }
 
         args[i++] = p;
         while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' &&
-               *p != '<' && *p != '>') {
+               meta_token(p, &len) == NULL) {
             p++;
         }
 
@@ -111,12 +164,12 @@ int tokenize(char* input, char** args, int max_args) {
             break;
         }
 
-        char op = *p;
+        tok = meta_token(p, &len);
         *p = '\0';
-        p++;
+        p += tok != NULL ? len : 1;
 
-        if ((op == '<' || op == '>') && i < max_args - 1) {
-            args[i++] = (op == '<') ? "<" : ">";
+        if (tok != NULL && i < max_args - 1) {
+            args[i++] = tok;
         }
     }
 
@@ -124,16 +177,41 @@ int tokenize(char* input, char** args, int max_args) {
     return i;
 }
 
-char* substitute(char* part, char* buf, size_t size) {
+void expand_aliases(char* input, char* out, size_t out_size) {
+    char* p = input;
+    char* o = out;
+    char* oend = out + out_size - 1;
+    char word[PATH_MAX];
+    int wlen;
+    char* rep;
     Alias* a;
-    for (a = aliases; a->name != NULL; a++) {
-        if (strcmp(part, a->name) == 0) {
-            strncpy(buf, a->definition, size - 1);
-            buf[size - 1] = '\0';
-            return buf;
+
+    while (*p != '\0' && o < oend) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || strchr("<>|&", *p) != NULL) {
+            *o++ = *p++;
+            continue;
+        }
+
+        wlen = 0;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' &&
+               strchr("<>|&", *p) == NULL && wlen < (int)sizeof(word) - 1) {
+            word[wlen++] = *p++;
+        }
+        word[wlen] = '\0';
+
+        rep = word;
+        for (a = aliases; a->name != NULL; a++) {
+            if (strcmp(word, a->name) == 0) {
+                rep = a->definition;
+                break;
+            }
+        }
+
+        while (*rep != '\0' && o < oend) {
+            *o++ = *rep++;
         }
     }
-    return expand_tilde(part, buf, size);
+    *o = '\0';
 }
 
 char* expand_tilde(char* path, char* buf, size_t size) {
@@ -149,26 +227,26 @@ char* expand_tilde(char* path, char* buf, size_t size) {
 int cd(char* directory) {
     char *home = getenv("HOME");
     if (directory == NULL) {
-        chdir(home);
-        return 0;
+        return chdir(home);
     }
 
     if (chdir(directory) == -1) {
         fprintf(stderr, "cd: %s: No such directory found.\n", directory);
+        return -1;
     }
+    return 0;
 }
 
 int builtin_cd(char** args) {
-    cd(args[1]);
-    return 0;
+    return cd(args[1]);
 }
 
 int builtin_updir(char** args) {
-    cd(args[0]);
-    return 0;
+    return cd(args[0]);
 }
 
 int builtin_exit(char** args) {
+    printf("\nbye bye o/\n");
     exit(0);
 }
 
@@ -257,20 +335,75 @@ int redirect(char** args) {
 }
 
 int execute(char** args) {
-    pid_t pid = fork();
-    if (pid == -1) {
-        perror("fork");
-        return -1;
-    } else if (pid == 0) {
-        if (redirect(args) == -1) {
-            exit(1);
+    char** cmds[MAX_CMDS];
+    pid_t pids[MAX_CMDS];
+    int num_cmds = 1;
+    int in_fd = STDIN_FILENO;
+    int pipefd[2];
+    int status = 0;
+    int i;
+
+    cmds[0] = args;
+    for (i = 0; args[i] != NULL; i++) {
+        if (strcmp(args[i], "|") == 0) {
+            args[i] = NULL;
+            if (num_cmds < MAX_CMDS) {
+                cmds[num_cmds++] = &args[i + 1];
+            }
         }
-        execvp(args[0], args);
-        perror(args[0]);
-        exit(1);
     }
 
-    int status;
-    waitpid(pid, &status, 0);
+    for (i = 0; i < num_cmds; i++) {
+        int has_next = (i < num_cmds - 1);
+        if (has_next && pipe(pipefd) == -1) {
+            perror("pipe");
+            return -1;
+        }
+
+        pid_t pid = fork();
+        if (pid == -1) {
+            perror("fork");
+            return -1;
+        }
+        if (pid == 0) {
+            signal(SIGINT, SIG_DFL);
+            if (in_fd != STDIN_FILENO) {
+                dup2(in_fd, STDIN_FILENO);
+                close(in_fd);
+            }
+            if (has_next) {
+                close(pipefd[0]);
+                dup2(pipefd[1], STDOUT_FILENO);
+                close(pipefd[1]);
+            }
+            if (redirect(cmds[i]) == -1) {
+                exit(1);
+            }
+            execvp(cmds[i][0], cmds[i]);
+            perror(cmds[i][0]);
+            exit(1);
+        }
+
+        pids[i] = pid;
+        if (in_fd != STDIN_FILENO) {
+            close(in_fd);
+        }
+        if (has_next) {
+            close(pipefd[1]);
+            in_fd = pipefd[0];
+        } else {
+            in_fd = STDIN_FILENO;
+        }
+    }
+
+    __sysv_signal(SIGINT, SIG_IGN);
+    for (i = 0; i < num_cmds; i++) {
+        waitpid(pids[i], &status, 0);
+    }
+    __sysv_signal(SIGINT, interrupt);
     return status;
+}
+
+void interrupt(int sig) {
+    longjmp(jbuf, 1);
 }
